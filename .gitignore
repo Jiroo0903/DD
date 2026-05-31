@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Claude Code 内部
+.claude/
+
+# 输出 DWG 文件
+*.dwg
+
+# 临时文件
+*.tmp
+*.temp
