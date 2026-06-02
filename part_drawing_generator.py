@@ -172,7 +172,7 @@ class AcadConnection:
         return False
 
     def new_doc(self):
-        """使用参考 DWG 模板，打开后清空 ModelSpace，块定义保留"""
+        """创建新图纸：优先空白文档+块导入，失败时回退模板打开（均强制 UCS=World、DIMEXO=0）。"""
         import win32com.client
 
         if self.doc:
@@ -195,45 +195,103 @@ class AcadConnection:
             pass
         time.sleep(2)
 
-        tmpdir = os.path.join(tempfile.gettempdir(), "acad_output")
-        os.makedirs(tmpdir, exist_ok=True)
-        self._tmpl_path = os.path.join(tmpdir, f"tmpl_{int(time.time()*1000)}.dwg")
-        shutil.copy2(REFERENCE_DWG, self._tmpl_path)
-        tmpl_name = os.path.basename(self._tmpl_path)
+        # ── 方法 A：空白文档 + 块导入（推荐，UCS 纯净）──
+        imported = False
+        try:
+            self.doc = self.acad.Documents.Add()
+            time.sleep(3)
+            self.ms = self.doc.ModelSpace
+            print("  已创建空白文档")
 
-        # 打开模板 (不依赖返回值，Open 返回的是 <COMObject Open> 而非 Document)
-        self.acad.Documents.Open(self._tmpl_path)
-        time.sleep(6)
-
-        # 重新 Dispatch 获取全新 COM 引用
-        self.acad = win32com.client.Dispatch("AutoCAD.Application.25")
-        time.sleep(2)
-
-        # 从集合中查找文档
-        self.doc = None
-        for i in range(self.acad.Documents.Count):
-            d = self.acad.Documents.Item(i)
+            xref = self.ms.InsertBlock(
+                self.pt(0, 0), REFERENCE_DWG, 1.0, 1.0, 1.0, 0.0)
+            time.sleep(1)
             try:
-                if d.Name == tmpl_name:
-                    self.doc = d
-                    break
+                xref.Delete()
             except:
                 pass
-        if not self.doc:
-            raise RuntimeError(f"无法找到打开的文档: {tmpl_name}")
-        self.ms = self.doc.ModelSpace
+            print("  已导入参考 DWG 块定义")
+            imported = True
+        except Exception as e:
+            print(f"  [方法A 失败] {e}，回退方法B...")
+            try:
+                if self.doc:
+                    self.doc.Close(False)
+            except:
+                pass
+            self.doc = None
+            self.ms = None
+            time.sleep(2)
 
-        # 清空 ModelSpace
+        # ── 方法 B：直接打开参考 DWG 模板（兼容回退）──
+        if not imported:
+            tmpdir = os.path.join(tempfile.gettempdir(), "acad_output")
+            os.makedirs(tmpdir, exist_ok=True)
+            self._tmpl_path = os.path.join(tmpdir, f"tmpl_{int(time.time()*1000)}.dwg")
+            shutil.copy2(REFERENCE_DWG, self._tmpl_path)
+            tmpl_name = os.path.basename(self._tmpl_path)
+
+            self.acad.Documents.Open(self._tmpl_path)
+            time.sleep(6)
+
+            self.acad = win32com.client.Dispatch("AutoCAD.Application.25")
+            time.sleep(2)
+
+            self.doc = None
+            for i in range(self.acad.Documents.Count):
+                d = self.acad.Documents.Item(i)
+                try:
+                    if d.Name == tmpl_name:
+                        self.doc = d
+                        break
+                except:
+                    pass
+            if not self.doc:
+                raise RuntimeError(f"无法找到打开的文档: {tmpl_name}")
+            self.ms = self.doc.ModelSpace
+            print("  已打开参考 DWG 模板（方法B）")
+
+        # ── 清空 ModelSpace ──
         self._clear_ms()
 
-        # 设置样式
+        # ── UCS → World（COM + 命令行双保险）──
+        try:
+            self.doc.ActiveUCS = self.doc.UserCoordinateSystems.Item("World")
+        except Exception as e:
+            print(f"  [WARN] COM UCS→World: {e}")
+        try:
+            self.doc.SendCommand("_UCS _World ")
+        except Exception as e:
+            print(f"  [WARN] CMD UCS→World: {e}")
+        time.sleep(0.8)
+
+        try:
+            ucs_name = self.doc.ActiveUCS.Name
+            print(f"  当前 UCS: {ucs_name}")
+        except:
+            pass
+
+        # ── 强制关键标注变量（无论哪种方法都要确保）──
+        for var, val in [
+            ("DIMEXO", 0.0),      # 延伸线间隙 = 0（精确吸附几何点）
+            ("DIMEXE", 1.0),
+            ("DIMASZ", 2.5),
+            ("DIMTXT", 2.5),
+            ("DIMLFAC", 1.0),     # 测量比例因子 = 1
+            ("DIMASSOC", 2),
+        ]:
+            try:
+                self.doc.SetVariable(var, val)
+            except Exception as e:
+                print(f"  [WARN] {var}={val}: {e}")
+
+        # ── 设置文本和标注样式 ──
         try:
             self.doc.ActiveTextStyle = self.doc.TextStyles.Item(TEXT_STYLE)
         except Exception as e:
             print(f"  [WARN] 文本样式 '{TEXT_STYLE}': {e}")
         try:
             self.doc.ActiveDimStyle = self.doc.DimStyles.Item(DIM_STYLE)
-            # 设置 DimScale 匹配比例（在 insert_frame 后调用 set_dim_scale）
         except Exception as e:
             print(f"  [WARN] 标注样式 '{DIM_STYLE}': {e}")
 
@@ -325,6 +383,22 @@ class AcadConnection:
     def add_circle(self, cx, cy, r):
         return self.ms.AddCircle(self.pt(cx, cy), r)
 
+    def add_arc(self, cx, cy, radius, start_angle, end_angle):
+        """AddArc(Center, Radius, StartAngle, EndAngle) — 角度单位弧度"""
+        return self.ms.AddArc(self.pt(cx, cy), radius, start_angle, end_angle)
+
+    def add_dim_radial(self, cx, cy, radius, angle=0.0):
+        """AddDimRadial(Center, ChordPoint, LeaderLength) — 半径标注"""
+        # ChordPoint 在圆上，与 Center 距离 = radius
+        cpx = cx + radius * math.cos(angle)
+        cpy = cy + radius * math.sin(angle)
+        dim = self.ms.AddDimRadial(self.pt(cx, cy), self.pt(cpx, cpy), radius * 0.3)
+        try:
+            dim.StyleName = getattr(self, '_dim_style', DIM_STYLE)
+        except:
+            pass
+        return dim
+
     def add_text(self, x, y, text, height=3.5, rotation=0):
         return self.ms.AddText(text, self.pt(x, y), height)
 
@@ -332,9 +406,27 @@ class AcadConnection:
         return self.ms.AddDimAligned(
             self.pt(x1, y1), self.pt(x2, y2), self.pt(tx, ty))
 
-    def add_rotated_dim(self, x1, y1, x2, y2, tx, ty):
-        """添加线性标注 (DIMLINEAR) — 使用 AddDimAligned 对水平/垂直端点等效"""
-        dim = self.ms.AddDimAligned(self.pt(x1, y1), self.pt(x2, y2), self.pt(tx, ty))
+    def add_rotated_dim(self, x1, y1, x2, y2, tx, ty, rotation=None):
+        """添加线性标注 (DIMLINEAR)
+        rotation=None → 自动判断; 0.0→水平; pi/2→垂直
+
+        当两端点在同一水准线上时（水平标注 Y 相同 / 垂直标注 X 相同），
+        优先使用 AddDimAligned（诊断测试已验证其延伸线位置精确可靠）。
+        否则使用 AddDimRotated。
+        """
+        if rotation is None:
+            rotation = 0.0 if abs(x2 - x1) >= abs(y2 - y1) else math.pi / 2
+
+        # 同一轴线 → AddDimAligned（诊断测试证明在空白文档中百分百准确）
+        if (abs(rotation) < 0.01 and abs(y2 - y1) < 0.1):
+            dim = self.ms.AddDimAligned(
+                self.pt(x1, y1), self.pt(x2, y2), self.pt(tx, ty))
+        elif (abs(rotation - math.pi/2) < 0.01 and abs(x2 - x1) < 0.1):
+            dim = self.ms.AddDimAligned(
+                self.pt(x1, y1), self.pt(x2, y2), self.pt(tx, ty))
+        else:
+            dim = self.ms.AddDimRotated(
+                self.pt(x1, y1), self.pt(x2, y2), self.pt(tx, ty), rotation)
         try:
             dim.StyleName = getattr(self, '_dim_style', DIM_STYLE)
         except:
@@ -383,10 +475,49 @@ class AcadConnection:
 
 
 # ============================================================================
+# 弧线 → 线段转换（填充圆弧轮廓）
+# ============================================================================
+
+def arcs_to_edges(arcs, segments=24):
+    """将 3D 弧线采样为线段列表，用于投影轮廓"""
+    result = []
+    for a in (arcs or []):
+        cx, cy, cz = a['center']
+        r = a['radius']
+        n = a['normal']
+        # 构建弧平面局部坐标系
+        n_len = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
+        nx, ny, nz = n[0]/n_len, n[1]/n_len, n[2]/n_len
+        # u = n × (0,0,1)（或 (1,0,0) 若 n∥Z）
+        if abs(nz) > 0.999:
+            ux, uy, uz = 1.0, 0.0, 0.0
+        else:
+            ul = math.sqrt(nx*nx + ny*ny)
+            ux, uy, uz = -ny/ul, nx/ul, 0.0
+        # v = n × u
+        vx = ny*uz - nz*uy
+        vy = nz*ux - nx*uz
+        vz = nx*uy - ny*ux
+        # 采样
+        sa, ea = a['start_angle'], a['end_angle']
+        for i in range(segments):
+            t0 = sa + (ea - sa) * i / segments
+            t1 = sa + (ea - sa) * (i + 1) / segments
+            p0 = (cx + r*(math.cos(t0)*ux + math.sin(t0)*vx),
+                  cy + r*(math.cos(t0)*uy + math.sin(t0)*vy),
+                  cz + r*(math.cos(t0)*uz + math.sin(t0)*vz))
+            p1 = (cx + r*(math.cos(t1)*ux + math.sin(t1)*vx),
+                  cy + r*(math.cos(t1)*uy + math.sin(t1)*vy),
+                  cz + r*(math.cos(t1)*uz + math.sin(t1)*vz))
+            result.append([p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]])
+    return result
+
+
+# ============================================================================
 # 投影引擎
 # ============================================================================
 
-def project(edges, faces, circles, proj_type, flip_x, flip_y):
+def project(edges, faces, circles, arcs, proj_type, flip_x, flip_y):
     """3D -> 2D 投影"""
 
     if proj_type == "XY":
@@ -450,6 +581,29 @@ def project(edges, faces, circles, proj_type, flip_x, flip_y):
         else:
             extra_lines.append((r[1], r[2], r[3], r[4]))
 
+    # 弧线投影（轮廓弧 → 2D 弧 or 线）
+    proj_arcs = []
+    for a in (arcs or []):
+        n = a['normal']
+        # 仅当弧平面垂直于投影方向时，才投影为真弧
+        if proj_type == "XY" and abs(n[2]) > 0.99:
+            cx, cy, _ = a['center']; r = a['radius']
+            proj_arcs.append((cx, cy, r, a['start_angle'], a['end_angle']))
+        elif proj_type == "XZ" and abs(n[1]) > 0.99:
+            cx, _, cz = a['center']; r = a['radius']
+            proj_arcs.append((cx, cz, r, a['start_angle'], a['end_angle']))
+        elif proj_type == "YZ" and abs(n[0]) > 0.99:
+            _, cy, cz = a['center']; r = a['radius']
+            proj_arcs.append((cy, cz, r, a['start_angle'], a['end_angle']))
+        # 非正交弧投影为线 — 已由 arcs_to_edges 转为线段处理
+
+    # 面投影（用于缺口/凹槽检测）
+    proj_faces = []
+    for f in (faces or []):
+        pts_2d = [m(p[0], p[1], p[2]) for p in f]
+        if len(pts_2d) >= 3:
+            proj_faces.append(pts_2d)
+
     all_lines = proj_lines + extra_lines
 
     # 去重圆
@@ -465,11 +619,15 @@ def project(edges, faces, circles, proj_type, flip_x, flip_y):
     if flip_x:
         all_lines = [(-x1, y1, -x2, y2) for x1, y1, x2, y2 in all_lines]
         proj_circles = [(-cx, cy, r) for cx, cy, r in proj_circles]
+        proj_arcs = [(-cx, cy, r, sa, ea) for cx, cy, r, sa, ea in proj_arcs]
+        proj_faces = [[(-px, py) for px, py in pts] for pts in proj_faces]
     if flip_y:
         all_lines = [(x1, -y1, x2, -y2) for x1, y1, x2, y2 in all_lines]
         proj_circles = [(cx, -cy, r) for cx, cy, r in proj_circles]
+        proj_arcs = [(cx, -cy, r, sa, ea) for cx, cy, r, sa, ea in proj_arcs]
+        proj_faces = [[(px, -py) for px, py in pts] for pts in proj_faces]
 
-    return {"lines": all_lines, "circles": proj_circles}
+    return {"lines": all_lines, "circles": proj_circles, "arcs": proj_arcs, "faces": proj_faces}
 
 
 def bbox(geom):
@@ -478,6 +636,11 @@ def bbox(geom):
         xs.extend([x1, x2]); ys.extend([y1, y2])
     for cx, cy, r in geom["circles"]:
         xs.extend([cx - r, cx + r]); ys.extend([cy - r, cy + r])
+    for cx, cy, r, sa, ea in geom.get("arcs", []):
+        xs.extend([cx - r, cx + r]); ys.extend([cy - r, cy + r])
+    for pts in geom.get("faces", []):
+        for px, py in pts:
+            xs.append(px); ys.append(py)
     if not xs:
         return 0, 10, 0, 10
     return min(xs), max(xs), min(ys), max(ys)
@@ -487,6 +650,12 @@ def translate(geom, dx, dy):
     geom["lines"] = [(x1 + dx, y1 + dy, x2 + dx, y2 + dy)
                      for x1, y1, x2, y2 in geom["lines"]]
     geom["circles"] = [(cx + dx, cy + dy, r) for cx, cy, r in geom["circles"]]
+    if "arcs" in geom:
+        geom["arcs"] = [(cx + dx, cy + dy, r, sa, ea)
+                        for cx, cy, r, sa, ea in geom["arcs"]]
+    if "faces" in geom:
+        geom["faces"] = [[(px + dx, py + dy) for px, py in pts]
+                        for pts in geom["faces"]]
 
 
 # ============================================================================
@@ -569,7 +738,7 @@ def layout_six(views_geom, acad):
 # ============================================================================
 
 def draw_views(acad, views_geom):
-    """绘制几何图形"""
+    """绘制几何图形（线、圆、弧）"""
     acad.use_layer("0")
     for geom in views_geom.values():
         seen = set()
@@ -583,6 +752,9 @@ def draw_views(acad, views_geom):
         for cx, cy, r in geom["circles"]:
             if r > 0.01:
                 acad.add_circle(cx, cy, r)
+        for cx, cy, r, sa, ea in geom.get("arcs", []):
+            if r > 0.01:
+                acad.add_arc(cx, cy, r, sa, ea)
 
 
 # draw_labels 已移除 — 图框块"部件图图框"内已有视图标签（顶视图/底视图/前视图/后视图/左视图/右视图）
@@ -610,14 +782,32 @@ def add_dimensions(acad, positions, dim_off):
 
 
 def add_hole_edge_dims(acad, views_geom, positions, dim_off):
-    """孔位中心距部件边的尺寸标注"""
+    """孔位距边尺寸标注 — 按孔径分组，分线标注
+
+    规则:
+    1. 同孔径孔位共用一条尺寸线，不同孔径分线标注
+    2. 板件总长/总宽单独尺寸线，置于最外侧
+    3. 相邻尺寸线间距 = dim_off (30mm @ 1:5)
+    4. 尺寸线优先布置在靠近孔位一侧，上下/左右均匀分布
+    5. 水平总尺寸 → 最下方；垂直总尺寸 → 最左侧
+    """
     acad.use_layer("0")
-    dim_h = dim_off * 1.2
 
     for name, geom in views_geom.items():
         pos = positions[name]
         circles_2d = geom["circles"]
+
+        # 视图边界 — 用浮点坐标确保与几何完全对齐
+        vx, vy = pos["x"], pos["y"]
+        vw, vh = pos["w"], pos["h"]
+        vx2, vy2 = vx + vw, vy + vh
+
+        # ---- 无孔视图：仅外形尺寸 ----
         if not circles_2d:
+            if vw > 0.5:
+                acad.add_dim(vx, vy, vx2, vy, (vx + vx2) / 2, vy - dim_off)
+            if vh > 0.5:
+                acad.add_dim(vx2, vy, vx2, vy2, vx2 + dim_off, (vy + vy2) / 2)
             continue
 
         # 去重
@@ -629,39 +819,430 @@ def add_hole_edge_dims(acad, views_geom, positions, dim_off):
         if not seen:
             continue
 
-        # 视图边界（舍入到整数 mm）
-        vx = round(pos["x"]); vy = round(pos["y"])
-        vw = round(pos["w"]); vh = round(pos["h"])
-        vx2, vy2 = vx + vw, vy + vh
+        holes = [(round(cx, 1), round(cy, 1), round(r * 2)) for (cx, cy), r in seen.items()]
 
-        for (cx_raw, cy_raw), r in seen.items():
-            cx, cy = round(cx_raw), round(cy_raw)  # 圆心舍入到整数 mm
-            # 找最近的水平边（上/下）和垂直边（左/右）
-            dist_to_left = cx - vx
-            dist_to_right = vx2 - cx
-            dist_to_bottom = cy - vy
-            dist_to_top = vy2 - cy
+        # 按孔径分组
+        dia_groups = {}
+        for cx, cy, dia in holes:
+            dia_groups.setdefault(dia, []).append((cx, cy))
 
-            # 水平方向：标注到最近边
-            if dist_to_left <= dist_to_right:
-                dim_x1, dim_x2 = vx, cx
-                dim_tx = vx - dim_off
+        # ================================================================
+        # X 方向：水平尺寸线
+        # 同孔径需按 Y 区域拆分：靠近上边的孔 → 上方尺寸线，靠近下边的 → 下方
+        # ================================================================
+        x_defs = []
+        for dia, group in dia_groups.items():
+            near_top = [(cx, cy) for cx, cy in group if vy2 - cy < cy - vy]
+            near_bot = [(cx, cy) for cx, cy in group if vy2 - cy >= cy - vy]
+
+            for region_holes, region in [(near_top, 'above'), (near_bot, 'below')]:
+                if not region_holes:
+                    continue
+                xs = sorted(set(cx for cx, cy in region_holes))
+                x_to_y = {cx: next(hy for hx, hy in region_holes if hx == cx) for cx in xs}
+
+                # 偏好强度：基于孔群平均距中心距离，中心附近 = 弱偏好
+                n = len(region_holes)
+                avg_top = sum(vy2 - cy for _, cy in region_holes) / n
+                avg_bot = sum(cy - vy for _, cy in region_holes) / n
+                # 绝对值越大越远离中心，偏好越强
+                pref = (avg_bot - avg_top) * 10  # >0 → above
+                x_defs.append({'dia': dia, 'pref': pref, 'xs': xs, 'x_to_y': x_to_y})
+
+        # 总宽度线 (始终最下方)
+        total_x = {'dia': 0, 'pref': -1e9,
+                   'xs': [vx, vx2], 'x_to_y': {vx: vy, vx2: vy}}
+
+        above = [d for d in x_defs if d['pref'] > 0]
+        below = [d for d in x_defs if d['pref'] <= 0]
+        below.append(total_x)
+
+        # 平衡两侧数量（差 ≤ 1）
+        while len(above) - len(below) > 1:
+            above.sort(key=lambda d: d['pref'])   # 最弱偏好先移出
+            below.insert(0, above.pop(0))
+        while len(below) - len(above) > 1:
+            movable = [d for d in below if d['dia'] != 0]
+            if movable:
+                movable.sort(key=lambda d: -d['pref'])
+                below.remove(movable[0])
+                above.append(movable[0])
             else:
-                dim_x1, dim_x2 = cx, vx2
-                dim_tx = vx2 + dim_off
-            acad.add_rotated_dim(dim_x1, cy, dim_x2, cy, dim_tx, cy - dim_h)
+                break
 
-            # 垂直方向：标注到最近边
-            if dist_to_bottom <= dist_to_top:
-                dim_y1, dim_y2 = vy, cy
-                dim_ty = vy - dim_h * 1.5
+        above.sort(key=lambda d: -d['pref'])       # 近上边在前
+        below.sort(key=lambda d: d['pref'] if d['dia'] != 0 else 1e9)
+
+        # 总宽度移到最后(最外层)
+        below_dia = [d for d in below if d['dia'] != 0]
+        below_tot = [d for d in below if d['dia'] == 0]
+        below = below_dia + below_tot
+
+        # 绘制上方线 (y 递增远离视图)
+        y_line = vy2 + dim_off
+        for d in above:
+            chain = _build_chain_x(d, vx, vx2)
+            for i in range(len(chain) - 1):
+                _, x1, y1 = chain[i]; _, x2, y2 = chain[i + 1]
+                if abs(x2 - x1) < 0.01:
+                    continue  # 禁止 0 尺寸
+                tx = _dim_text_x(x1, x2, dim_off)
+                acad.add_rotated_dim(x1, y1, x2, y2, tx, y_line, rotation=0.0)
+            y_line += dim_off
+
+        # 绘制下方线 (y 递减远离视图)
+        y_line = vy - dim_off
+        for d in below:
+            chain = _build_chain_x(d, vx, vx2)
+            for i in range(len(chain) - 1):
+                _, x1, y1 = chain[i]; _, x2, y2 = chain[i + 1]
+                if abs(x2 - x1) < 0.01:
+                    continue
+                tx = _dim_text_x(x1, x2, dim_off)
+                acad.add_rotated_dim(x1, y1, x2, y2, tx, y_line, rotation=0.0)
+            y_line -= dim_off
+
+        # ================================================================
+        # Y 方向：垂直尺寸线
+        # 同孔径需按 X 区域拆分：靠近左边的孔 → 左侧尺寸线，靠近右边的 → 右侧
+        # ================================================================
+        y_defs = []
+        for dia, group in dia_groups.items():
+            near_left = [(cx, cy) for cx, cy in group if cx - vx <= vx2 - cx]
+            near_right = [(cx, cy) for cx, cy in group if cx - vx > vx2 - cx]
+
+            for region_holes, region in [(near_left, 'left'), (near_right, 'right')]:
+                if not region_holes:
+                    continue
+                ys = sorted(set(cy for cx, cy in region_holes))
+                y_to_x = {cy: next(hx for hx, hy in region_holes if hy == cy) for cy in ys}
+
+                n = len(region_holes)
+                avg_right = sum(vx2 - cx for cx, _ in region_holes) / n
+                avg_left = sum(cx - vx for cx, _ in region_holes) / n
+                # >0 → prefer right, 绝对值越大偏好越强
+                pref = (avg_left - avg_right) * 10
+                y_defs.append({'dia': dia, 'pref': pref, 'ys': ys, 'y_to_x': y_to_x})
+
+        # 总高度线 (始终最左侧)
+        total_y = {'dia': 0, 'pref': -1e9,
+                   'ys': [vy, vy2], 'y_to_x': {vy: vx, vy2: vx}}
+
+        left = [d for d in y_defs if d['pref'] <= 0]
+        right = [d for d in y_defs if d['pref'] > 0]
+        left.append(total_y)
+
+        while len(right) - len(left) > 1:
+            right.sort(key=lambda d: d['pref'])
+            left.insert(0, right.pop(0))
+        while len(left) - len(right) > 1:
+            movable = [d for d in left if d['dia'] != 0]
+            if movable:
+                movable.sort(key=lambda d: -d['pref'])
+                left.remove(movable[0])
+                right.append(movable[0])
             else:
-                dim_y1, dim_y2 = cy, vy2
-                dim_ty = vy2 + dim_h * 1.5
-            acad.add_rotated_dim(cx, dim_y1, cx, dim_y2,
-                                 cx + dim_off * 0.8, dim_ty)
+                break
 
-            dim_h -= dim_off * 0.3
+        left.sort(key=lambda d: d['pref'] if d['dia'] != 0 else 1e9)
+        right.sort(key=lambda d: -d['pref'])
+
+        left_dia = [d for d in left if d['dia'] != 0]
+        left_tot = [d for d in left if d['dia'] == 0]
+        left = left_dia + left_tot
+
+        # 绘制左侧线 (x 递减远离视图)
+        x_line = vx - dim_off
+        for d in left:
+            chain = _build_chain_y(d, vy, vy2)
+            for i in range(len(chain) - 1):
+                _, x1, y1 = chain[i]; _, x2, y2 = chain[i + 1]
+                if abs(y2 - y1) < 0.01:
+                    continue
+                ty = _dim_text_y(y1, y2, dim_off)
+                acad.add_rotated_dim(x1, y1, x2, y2, x_line, ty, rotation=math.pi/2)
+            x_line -= dim_off
+
+        # 绘制右侧线 (x 递增远离视图)
+        x_line = vx2 + dim_off
+        for d in right:
+            chain = _build_chain_y(d, vy, vy2)
+            for i in range(len(chain) - 1):
+                _, x1, y1 = chain[i]; _, x2, y2 = chain[i + 1]
+                if abs(y2 - y1) < 0.01:
+                    continue
+                ty = _dim_text_y(y1, y2, dim_off)
+                acad.add_rotated_dim(x1, y1, x2, y2, x_line, ty, rotation=math.pi/2)
+            x_line += dim_off
+
+
+def _build_chain_x(d, vx, vx2):
+    """构建 X 方向链: (type, x, y)"""
+    xs = d['xs']; x_to_y = d['x_to_y']
+    chain = []
+    need_left = any(cx - vx <= vx2 - cx for cx in xs)
+    need_right = any(vx2 - cx < cx - vx for cx in xs)
+    if need_left:
+        chain.append(('E', vx, x_to_y[xs[0]]))
+    for cx in xs:
+        chain.append(('H', cx, x_to_y[cx]))
+    if need_right:
+        chain.append(('E', vx2, x_to_y[xs[-1]]))
+    return chain
+
+
+def _build_chain_y(d, vy, vy2):
+    """构建 Y 方向链: (type, x, y)"""
+    ys = d['ys']; y_to_x = d['y_to_x']
+    chain = []
+    need_bot = any(cy - vy <= vy2 - cy for cy in ys)
+    need_top = any(vy2 - cy < cy - vy for cy in ys)
+    if need_bot:
+        chain.append(('E', y_to_x[ys[0]], vy))
+    for cy in ys:
+        chain.append(('H', y_to_x[cy], cy))
+    if need_top:
+        chain.append(('E', y_to_x[ys[-1]], vy2))
+    return chain
+
+
+def _dim_text_x(x1, x2, dim_off):
+    """水平标注文字 X 位置：短段偏移避让重叠"""
+    tx = (x1 + x2) / 2
+    if x2 - x1 < dim_off * 1.2:
+        tx += dim_off * 0.4
+    return tx
+
+
+def _dim_text_y(y1, y2, dim_off):
+    """垂直标注文字 Y 位置：短段偏移避让重叠"""
+    ty = (y1 + y2) / 2
+    if y2 - y1 < dim_off * 1.2:
+        ty += dim_off * 0.4
+    return ty
+
+
+def add_arc_radius_dims(acad, views_geom):
+    """弧线半径标注 (R 值)"""
+    acad.use_layer("0")
+    for name, geom in views_geom.items():
+        for cx, cy, r, sa, ea in geom.get("arcs", []):
+            if r < 0.5:
+                continue
+            # 标注角度取弧中点
+            mid_angle = (sa + ea) / 2
+            acad.add_dim_radial(cx, cy, r, mid_angle)
+
+
+# ============================================================================
+# 缺口 / 凹槽检测与尺寸标注
+# ============================================================================
+
+def detect_notches(geom, tol=1.0):
+    """从 2D 轮廓边线检测矩形缺口/凹槽
+
+    策略：在视图四边找边界覆盖的"缺口"——相邻覆盖段之间的空隙。
+    空隙两端若有向内延申的垂直线段，且二者由水平线段连接，则为缺口。
+    """
+    lines = geom["lines"]
+    if not lines:
+        return []
+
+    xs = []; ys = []
+    for x1, y1, x2, y2 in lines:
+        xs.extend([x1, x2]); ys.extend([y1, y2])
+    v_min, v_max = min(xs), max(xs)
+    h_min, h_max = min(ys), max(ys)
+
+    # 确定某线段是否在指定边界上
+    def on_boundary(x1, y1, x2, y2, side):
+        if side == 'top':
+            return (abs(y1 - h_max) < tol and abs(y2 - h_max) < tol
+                    and abs(y1 - y2) < tol and abs(x1 - x2) > 0.1)
+        elif side == 'bottom':
+            return (abs(y1 - h_min) < tol and abs(y2 - h_min) < tol
+                    and abs(y1 - y2) < tol and abs(x1 - x2) > 0.1)
+        elif side == 'left':
+            return (abs(x1 - v_min) < tol and abs(x2 - v_min) < tol
+                    and abs(x1 - x2) < tol and abs(y1 - y2) > 0.1)
+        elif side == 'right':
+            return (abs(x1 - v_max) < tol and abs(x2 - v_max) < tol
+                    and abs(x1 - x2) < tol and abs(y1 - y2) > 0.1)
+        return False
+
+    # 在 boundary 上查找 gaps
+    def find_boundary_gaps(side):
+        if side in ('top', 'bottom'):
+            segs = []
+            for x1, y1, x2, y2 in lines:
+                if on_boundary(x1, y1, x2, y2, side):
+                    segs.append((min(x1, x2), max(x1, x2)))
+            segs.sort()
+            merged = []
+            for s, e in segs:
+                if merged and s <= merged[-1][1] + tol * 2:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            gaps = []
+            prev_end = v_min
+            for s, e in merged:
+                if s - prev_end > tol * 3:
+                    gaps.append((prev_end, s))
+                prev_end = max(prev_end, e)
+            if v_max - prev_end > tol * 3:
+                gaps.append((prev_end, v_max))
+            return gaps
+        else:
+            segs = []
+            for x1, y1, x2, y2 in lines:
+                if on_boundary(x1, y1, x2, y2, side):
+                    segs.append((min(y1, y2), max(y1, y2)))
+            segs.sort()
+            merged = []
+            for s, e in segs:
+                if merged and s <= merged[-1][1] + tol * 2:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                else:
+                    merged.append((s, e))
+            gaps = []
+            prev_end = h_min
+            for s, e in merged:
+                if s - prev_end > tol * 3:
+                    gaps.append((prev_end, s))
+                prev_end = max(prev_end, e)
+            if h_max - prev_end > tol * 3:
+                gaps.append((prev_end, h_max))
+            return gaps
+
+    # 在缺口范围内查找向内延伸的线段长度（缺口深度）
+    def find_notch_depth(gap_start, gap_end, side, boundary_ref):
+        """返回最深的内凹距离；放宽匹配容差至 2×tol"""
+        margin = tol * 2.0
+        if side in ('top', 'bottom'):
+            depths = set()
+            for x1, y1, x2, y2 in lines:
+                if abs(x1 - x2) > tol:
+                    continue
+                if abs(x1 - gap_start) < margin or abs(x1 - gap_end) < margin:
+                    y_top = max(y1, y2)
+                    y_bot = min(y1, y2)
+                    if abs(y_top - boundary_ref) < margin:
+                        d = y_top - y_bot
+                        if d > tol:
+                            depths.add(round(d, 1))
+            return max(depths) if depths else None
+        else:
+            depths = set()
+            for x1, y1, x2, y2 in lines:
+                if abs(y1 - y2) > tol:
+                    continue
+                if abs(y1 - gap_start) < margin or abs(y1 - gap_end) < margin:
+                    x_right = max(x1, x2)
+                    x_left = min(x1, x2)
+                    if abs(x_right - boundary_ref) < margin:
+                        d = x_right - x_left
+                        if d > tol:
+                            depths.add(round(d, 1))
+                    elif abs(x_left - boundary_ref) < margin:
+                        d = x_right - x_left
+                        if d > tol:
+                            depths.add(round(d, 1))
+            return max(depths) if depths else None
+
+    notches = []
+    for side in ('top', 'bottom', 'left', 'right'):
+        gaps = find_boundary_gaps(side)
+        b_ref = h_max if side == 'top' else (h_min if side == 'bottom' else (v_max if side == 'right' else v_min))
+        for gs, ge in gaps:
+            gw = round(abs(ge - gs), 1)
+            gd = find_notch_depth(gs, ge, side, b_ref)
+            if gd and gw > tol and gd > tol:
+                notches.append({
+                    'side': side,
+                    'gap_start': round(min(gs, ge), 1),
+                    'gap_end': round(max(gs, ge), 1),
+                    'width': gw,
+                    'depth': gd
+                })
+    return notches
+
+
+def add_notch_dims(acad, views_geom, dim_off):
+    """为所有检测到的缺口/凹槽添加尺寸标注（宽度 + 深度）"""
+    acad.use_layer("0")
+    ds = getattr(acad, '_dim_style', DIM_STYLE)
+
+    total_notches = 0
+    for name, geom in views_geom.items():
+        notches = detect_notches(geom)
+        if notches:
+            print(f"  [缺口] {name}: 检测到 {len(notches)} 个缺口")
+            total_notches += len(notches)
+        else:
+            continue
+
+        lines = geom["lines"]
+        xs = []; ys = []
+        for x1, y1, x2, y2 in lines:
+            xs.extend([x1, x2]); ys.extend([y1, y2])
+        v_min, v_max = min(xs), max(xs)
+        h_min, h_max = min(ys), max(ys)
+
+        # 统计已有标注线数量，避免重叠
+        top_line_count = 1
+        bot_line_count = 1
+        left_line_count = 1
+        right_line_count = 1
+
+        for nc in notches:
+            side = nc['side']
+            gs, ge = nc['gap_start'], nc['gap_end']
+            w, d = nc['width'], nc['depth']
+
+            if side == 'top':
+                # 宽度标注在缺口上方
+                y_line = h_max + dim_off * (top_line_count + 1)
+                acad.add_rotated_dim(gs, h_max, ge, h_max,
+                                     (gs + ge) / 2, y_line, rotation=0.0)
+                # 深度标注在缺口侧面
+                x_line = v_min - dim_off * (left_line_count + 1)
+                if ge - gs > dim_off * 2:
+                    # 缺口足够宽时，深度标注放在缺口内部
+                    acad.add_rotated_dim(gs, h_max - d, gs, h_max,
+                                         gs - dim_off, h_max - d / 2, rotation=math.pi/2)
+                else:
+                    acad.add_rotated_dim(gs, h_max - d, gs, h_max,
+                                         gs - dim_off, h_max - d / 2, rotation=math.pi/2)
+                top_line_count += 1
+
+            elif side == 'bottom':
+                y_line = h_min - dim_off * (bot_line_count + 1)
+                acad.add_rotated_dim(gs, h_min, ge, h_min,
+                                     (gs + ge) / 2, y_line, rotation=0.0)
+                x_line = v_min - dim_off * (left_line_count + 1)
+                acad.add_rotated_dim(gs, h_min + d, gs, h_min,
+                                     gs - dim_off, h_min + d / 2, rotation=math.pi/2)
+                bot_line_count += 1
+
+            elif side == 'left':
+                acad.add_rotated_dim(v_min, gs, v_min, ge,
+                                     v_min - dim_off * (left_line_count + 1),
+                                     (gs + ge) / 2, rotation=math.pi/2)
+                acad.add_rotated_dim(v_min + d, gs, v_min, gs,
+                                     v_min + d / 2, gs - dim_off, rotation=0.0)
+                left_line_count += 1
+
+            elif side == 'right':
+                acad.add_rotated_dim(v_max, gs, v_max, ge,
+                                     v_max + dim_off * (right_line_count + 1),
+                                     (gs + ge) / 2, rotation=math.pi/2)
+                acad.add_rotated_dim(v_max - d, gs, v_max, gs,
+                                     v_max - d / 2, gs - dim_off, rotation=0.0)
+                right_line_count += 1
+
+    if total_notches > 0:
+        print(f"  [缺口] 总计 {total_notches} 个缺口/凹槽已标注")
 
 
 def annotate_holes(acad, views_geom, positions, layout, text_h, dim_off):
@@ -793,19 +1374,34 @@ def process_one(json_path, part_name, output_path, acad, product_name=None):
 
     edges = data.get('edges', [])
     circles = data.get('circles', [])
+    arcs = data.get('arcs', [])
+    faces = data.get('faces', [])
 
-    print(f"  边线:{len(edges)} 圆:{len(circles)}")
+    # 弧线 → 线段填充轮廓
+    arc_edges = arcs_to_edges(arcs, segments=48)
+    all_edges = edges + arc_edges
 
-    if not edges and not circles:
+    print(f"  边线:{len(edges)} 弧:{len(arcs)} 面:{len(faces)} 圆:{len(circles)}")
+
+    if len(arcs) == 0 and len(circles) == 0:
+        print(f"  ⚠ 未检测到圆弧/圆数据。请确保已部署最新版 sketchup_export.rb 到 SketchUp 插件目录")
+        print(f"     → 复制 D:\\06_CC\\01_First_CC\\Jiro\\sketchup_export.rb")
+        print(f"     → 到 %APPDATA%\\SketchUp\\SketchUp 2024\\SketchUp\\Plugins\\")
+        print(f"     → 然后重新打开 SketchUp 模型导出 JSON")
+
+    if not all_edges and not circles:
         print("  [跳过] 无几何数据")
         return None
 
     # 3D 尺寸
     xs, ys, zs = [], [], []
-    for e in edges:
+    for e in all_edges:
         xs.extend([e[0], e[3]]); ys.extend([e[1], e[4]]); zs.extend([e[2], e[5]])
     for c in circles:
         cx, cy, cz = c['center']; r = c['radius']
+        xs.extend([cx - r, cx + r]); ys.extend([cy - r, cy + r]); zs.extend([cz - r, cz + r])
+    for a in arcs:
+        cx, cy, cz = a['center']; r = a['radius']
         xs.extend([cx - r, cx + r]); ys.extend([cy - r, cy + r]); zs.extend([cz - r, cz + r])
 
     pw = round(max(xs) - min(xs), 1)
@@ -818,14 +1414,15 @@ def process_one(json_path, part_name, output_path, acad, product_name=None):
     print(f"  比例: 1:{drawing_scale} (图框缩放: {block_scale:.4f})")
 
     # 文字高度和尺寸偏移
+    # 标注线距视图轮廓 30mm（1:5），其他比例等比缩放
     text_h = max(3.0, round(max(pw, pd) / 15))
-    dim_off = text_h * 2.5
+    dim_off = 30.0 * (drawing_scale / 5.0)
 
     # 六视图投影
     views_geom = {}
     for view_def in SIX_VIEWS:
         name, proj, fx, fy = view_def
-        views_geom[name] = project(edges, [], circles, proj, fx, fy)
+        views_geom[name] = project(all_edges, faces, circles, arcs, proj, fx, fy)
         x1, x2, y1, y2 = bbox(views_geom[name])
         print(f"    {name}: {x2-x1:.0f}x{y2-y1:.0f}")
 
@@ -839,8 +1436,9 @@ def process_one(json_path, part_name, output_path, acad, product_name=None):
 
     # 绘制（标签由图框块提供，无需重复绘制）
     draw_views(acad, views_geom)
-    add_dimensions(acad, positions, dim_off)
     add_hole_edge_dims(acad, views_geom, positions, dim_off)
+    add_arc_radius_dims(acad, views_geom)
+    add_notch_dims(acad, views_geom, dim_off)
     annotate_holes(acad, views_geom, positions, layout, text_h, dim_off)
     draw_title_block(acad, part_name, layout, text_h, product_name)
 
@@ -1024,6 +1622,7 @@ def main():
                             'edges': list(cg.get('edges', [])),
                             'circles': list(cg.get('circles', [])),
                             'faces': list(cg.get('faces', [])),
+                            'arcs': list(cg.get('arcs', [])),
                         }
                 for child_name, child_geo in children.items():
                     parent_name = child_name.split('/')[0]
